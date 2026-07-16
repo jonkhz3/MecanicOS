@@ -1,12 +1,14 @@
 import { useState, useEffect, useCallback } from "react";
-import { Wrench, Plus, Pencil, Trash2, LogOut, Building2, MapPin, Users, X, Loader2, Car, UserCog, ToggleLeft, ToggleRight, Menu, ClipboardCheck, Search, Share2, Printer, ArrowLeft, Check, Fuel, UserPlus, ClipboardList, PackagePlus, DollarSign, ChevronRight, Save, LogOut as ExitIcon, AlertTriangle, Receipt, Settings, Eye, EyeOff, ShieldAlert, ChevronDown, ChevronUp } from "lucide-react";
+import { Wrench, Plus, Pencil, Trash2, LogOut, Building2, MapPin, Users, X, Loader2, Car, UserCog, ToggleLeft, ToggleRight, Menu, ClipboardCheck, Search, Share2, Printer, ArrowLeft, Check, Fuel, UserPlus, ClipboardList, PackagePlus, DollarSign, ChevronRight, Save, LogOut as ExitIcon, AlertTriangle, Receipt, Settings, Eye, EyeOff, ShieldAlert, ChevronDown, ChevronUp, Crown, Lock, Wallet, CircleDollarSign } from "lucide-react";
 
 // =========================================================
-// CONFIG — reemplaza con los datos de tu proyecto Supabase
-// (Settings → API en el dashboard de Supabase)
+// CONFIG — viene de variables de entorno (.env local, o del
+// dashboard de Vercel/Netlify en producción). Nunca hardcodees
+// esto directo en el código.
 // =========================================================
-const SUPABASE_URL = "https://szeggdeudkznplwlwcny.supabase.co";
-const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InN6ZWdnZGV1ZGt6bnBsd2x3Y255Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODM5NTczMTcsImV4cCI6MjA5OTUzMzMxN30.nH-zSaDfpjZGpUSFVw0qClEQC8KAhaQO5VEooPCaTbU";
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const MISSING_CONFIG = !SUPABASE_URL || !SUPABASE_ANON_KEY;
 
 // =========================================================
 // Cliente Supabase minimalista (fetch puro, sin SDK)
@@ -257,7 +259,8 @@ function AuthScreen({ onAuthed }) {
       const profile = profiles[0];
       const companies = await sb.from("companies").select(token, "*", `&id=eq.${profile.company_id}`);
       const branches = await sb.from("branches").select(token, "*", `&company_id=eq.${profile.company_id}&order=name`);
-      onAuthed({ token, user: auth.user, profile, company: companies[0], branches });
+      const subs = await sb.from("subscriptions").select(token, "*", `&company_id=eq.${profile.company_id}`).catch(() => []);
+      onAuthed({ token, user: auth.user, profile, company: companies[0], branches, subscription: subs?.[0] || null });
     } catch (e) {
       setError(e.message);
     } finally {
@@ -290,7 +293,8 @@ function AuthScreen({ onAuthed }) {
       const [company] = await sb.from("companies").select(token, "*", `&id=eq.${company_id}`);
       const [branch] = await sb.from("branches").select(token, "*", `&id=eq.${branch_id}`);
       const [profile] = await sb.from("profiles").select(token, "*", `&id=eq.${auth.user.id}`);
-      onAuthed({ token, user: auth.user, profile, company, branches: [branch] });
+      const subs = await sb.from("subscriptions").select(token, "*", `&company_id=eq.${company_id}`).catch(() => []);
+      onAuthed({ token, user: auth.user, profile, company, branches: [branch], subscription: subs?.[0] || null });
     } catch (e) {
       setError(e.message);
     } finally {
@@ -2816,11 +2820,350 @@ function FelConfigForm({ token, companyId, branchId, existing, onSaved, allowDel
 // =========================================================
 // Shell principal (post-login)
 // =========================================================
+// =========================================================
+// Pantalla de cuenta suspendida (falta de pago)
+// =========================================================
+function SuspendedScreen({ company, onLogout }) {
+  return (
+    <div style={{ minHeight: "100vh", background: T.bg, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <Plate style={{ maxWidth: 440, padding: 28, textAlign: "center" }}>
+        <Lock size={26} color={T.danger} style={{ marginBottom: 12 }} />
+        <div style={{ ...display, fontSize: 19, fontWeight: 600, color: T.text, marginBottom: 8 }}>Cuenta suspendida</div>
+        <div style={{ fontSize: 13, color: T.muted, lineHeight: 1.6, marginBottom: 20 }}>
+          El acceso de <b style={{ color: T.text }}>{company?.name}</b> está suspendido por falta de pago.
+          Contacta al administrador de la plataforma para regularizar tu suscripción.
+        </div>
+        <Button variant="ghost" onClick={onLogout}><LogOut size={14} /> Cerrar sesión</Button>
+      </Plate>
+    </div>
+  );
+}
+
+// =========================================================
+// Módulo: Panel de plataforma (solo tú — is_platform_admin)
+// Cobro por sucursal, manual. No es visible para los talleres.
+// =========================================================
+function addOneMonth(dateStr) {
+  const d = dateStr ? new Date(dateStr) : new Date();
+  d.setMonth(d.getMonth() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
+function daysUntil(dateStr) {
+  if (!dateStr) return null;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const target = new Date(dateStr); target.setHours(0, 0, 0, 0);
+  return Math.round((target - today) / 86400000);
+}
+
+function DueBadge({ periodEnd }) {
+  const days = daysUntil(periodEnd);
+  if (days === null) return <span style={{ fontSize: 12, color: T.muted }}>Sin ciclo definido</span>;
+  if (days < 0) return <span style={{ fontSize: 12, color: T.danger, fontWeight: 600 }}>Vencido hace {Math.abs(days)}d</span>;
+  if (days <= 5) return <span style={{ fontSize: 12, color: T.accent, fontWeight: 600 }}>Vence en {days}d</span>;
+  return <span style={{ fontSize: 12, color: T.success }}>Vence en {days}d</span>;
+}
+
+const SUB_STATUS_LABELS = { activo: "Activo", moroso: "Moroso", suspendido: "Suspendido" };
+const SUB_STATUS_COLORS = { activo: T.success, moroso: T.accent, suspendido: T.danger };
+const PAYMENT_METHODS_SUB = ["Transferencia", "Depósito", "Efectivo", "Otro"];
+
+function PlatformPanelView({ token }) {
+  const [companies, setCompanies] = useState([]);
+  const [branches, setBranches] = useState([]);
+  const [subs, setSubs] = useState([]);
+  const [payments, setPayments] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [selectedCompanyId, setSelectedCompanyId] = useState(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [comp, br, sub, pay] = await Promise.all([
+        sb.from("companies").select(token, "*", `&order=name`),
+        sb.from("branches").select(token, "id,company_id", ``),
+        sb.from("subscriptions").select(token, "*", ``),
+        sb.from("subscription_payments").select(token, "*", `&order=created_at.desc`),
+      ]);
+      setCompanies(comp || []);
+      setBranches(br || []);
+      setSubs(sub || []);
+      setPayments(pay || []);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const branchCount = (companyId) => branches.filter((b) => b.company_id === companyId).length;
+  const subOf = (companyId) => subs.find((s) => s.company_id === companyId);
+  const lastPaymentOf = (companyId) => payments.find((p) => p.company_id === companyId);
+
+  const selectedCompany = companies.find((c) => c.id === selectedCompanyId);
+
+  if (selectedCompany) {
+    return (
+      <PlatformCompanyDetail
+        token={token}
+        company={selectedCompany}
+        branchCount={branchCount(selectedCompany.id)}
+        subscription={subOf(selectedCompany.id)}
+        payments={payments.filter((p) => p.company_id === selectedCompany.id)}
+        onBack={() => setSelectedCompanyId(null)}
+        onChanged={load}
+      />
+    );
+  }
+
+  const totalMensual = companies.reduce((sum, c) => {
+    const s = subOf(c.id);
+    if (!s) return sum;
+    return sum + Number(s.branch_price || 0) * branchCount(c.id);
+  }, 0);
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
+        <Crown size={20} color={T.accent} />
+        <div style={{ ...display, fontSize: 22, fontWeight: 600, color: T.text }}>Panel de plataforma</div>
+      </div>
+      <div style={{ fontSize: 13, color: T.muted, marginBottom: 18 }}>
+        {companies.length} empresa(s) · Ingreso mensual esperado: <span style={{ color: T.accent, ...mono }}>Q{totalMensual.toFixed(2)}</span>
+      </div>
+
+      <ErrorBanner msg={error} />
+
+      <Plate style={{ overflow: "hidden" }}>
+        {loading ? (
+          <div style={{ padding: 40, textAlign: "center", color: T.muted }}>Cargando…</div>
+        ) : companies.length === 0 ? (
+          <div style={{ padding: 40, textAlign: "center", color: T.muted }}>No hay empresas registradas todavía.</div>
+        ) : (
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14 }}>
+              <thead>
+                <tr style={{ borderBottom: `1px solid ${T.border}` }}>
+                  {["Empresa", "Sucursales", "Q/sucursal", "Total mensual", "Estado", "Vencimiento", ""].map((h) => (
+                    <th key={h} style={{ textAlign: "left", padding: "12px 16px", fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase", color: T.muted, fontWeight: 500 }}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {companies.map((c) => {
+                  const s = subOf(c.id);
+                  const bc = branchCount(c.id);
+                  const price = Number(s?.branch_price || 0);
+                  return (
+                    <tr key={c.id} onClick={() => setSelectedCompanyId(c.id)} style={{ borderBottom: `1px solid ${T.border}`, cursor: "pointer" }}>
+                      <td style={{ padding: "12px 16px", color: T.text, fontWeight: 600 }}>{c.name}</td>
+                      <td style={{ padding: "12px 16px", color: T.muted, ...mono }}>{bc}</td>
+                      <td style={{ padding: "12px 16px", color: T.muted, ...mono }}>Q{price.toFixed(2)}</td>
+                      <td style={{ padding: "12px 16px", color: T.accent, ...mono, fontWeight: 600 }}>Q{(price * bc).toFixed(2)}</td>
+                      <td style={{ padding: "12px 16px" }}>
+                        <span style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.04em", color: SUB_STATUS_COLORS[s?.status || "activo"] }}>
+                          {SUB_STATUS_LABELS[s?.status || "activo"]}
+                        </span>
+                      </td>
+                      <td style={{ padding: "12px 16px" }}>
+                        <DueBadge periodEnd={s?.period_end} />
+                      </td>
+                      <td style={{ padding: "12px 16px", textAlign: "right", color: T.muted }}>→</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Plate>
+    </div>
+  );
+}
+
+function PlatformCompanyDetail({ token, company, branchCount, subscription, payments, onBack, onChanged }) {
+  const [branchPrice, setBranchPrice] = useState(subscription?.branch_price ?? 0);
+  const [status, setStatus] = useState(subscription?.status || "activo");
+  const [notes, setNotes] = useState(subscription?.notes || "");
+  const [periodEnd, setPeriodEnd] = useState(subscription?.period_end || "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [savedFlash, setSavedFlash] = useState(false);
+
+  const [payAmount, setPayAmount] = useState("");
+  const [payMethod, setPayMethod] = useState(PAYMENT_METHODS_SUB[0]);
+  const [payReference, setPayReference] = useState("");
+  const [payPeriod, setPayPeriod] = useState("");
+
+  const monthlyTotal = Number(branchPrice || 0) * branchCount;
+
+  async function saveSubscription() {
+    setError("");
+    setSaving(true);
+    try {
+      const payload = { branch_price: Number(branchPrice) || 0, status, notes: notes || null, period_end: periodEnd || null };
+      if (subscription) {
+        await sb.from("subscriptions").update(token, subscription.id, payload);
+      } else {
+        await sb.from("subscriptions").insert(token, { ...payload, company_id: company.id, period_start: new Date().toISOString().slice(0, 10) });
+      }
+      setSavedFlash(true);
+      setTimeout(() => setSavedFlash(false), 1800);
+      await onChanged();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function logPayment() {
+    setError("");
+    try {
+      if (!payAmount || Number(payAmount) <= 0) throw new Error("Ingresa un monto válido.");
+      setSaving(true);
+      await sb.from("subscription_payments").insert(token, {
+        company_id: company.id,
+        amount: Number(payAmount),
+        method: payMethod,
+        reference: payReference || null,
+        period_label: payPeriod || null,
+      });
+
+      // Extiende el ciclo: si todavía no vencía, suma un mes desde donde
+      // vencía antes (no le "regala" días); si ya venció o no había ciclo,
+      // arranca un mes nuevo desde hoy.
+      const base = periodEnd && daysUntil(periodEnd) >= 0 ? periodEnd : new Date().toISOString().slice(0, 10);
+      const newPeriodEnd = addOneMonth(base);
+      const newStatus = status === "suspendido" ? status : "activo"; // un pago no reactiva una suspensión manual
+
+      if (subscription) {
+        await sb.from("subscriptions").update(token, subscription.id, {
+          period_end: newPeriodEnd,
+          period_start: subscription.period_start || new Date().toISOString().slice(0, 10),
+          status: newStatus,
+        });
+      } else {
+        await sb.from("subscriptions").insert(token, {
+          company_id: company.id,
+          branch_price: Number(branchPrice) || 0,
+          period_start: new Date().toISOString().slice(0, 10),
+          period_end: newPeriodEnd,
+          status: newStatus,
+        });
+      }
+      setPeriodEnd(newPeriodEnd);
+      setStatus(newStatus);
+
+      setPayAmount(""); setPayReference(""); setPayPeriod("");
+      await onChanged();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div style={{ maxWidth: 620 }}>
+      <button onClick={onBack} style={{ display: "flex", alignItems: "center", gap: 6, background: "none", border: "none", color: T.muted, cursor: "pointer", fontSize: 13, marginBottom: 16 }}>
+        <ArrowLeft size={15} /> Volver al panel
+      </button>
+
+      <div style={{ ...display, fontSize: 22, fontWeight: 600, color: T.text, marginBottom: 4 }}>{company.name}</div>
+      <div style={{ fontSize: 13, color: T.muted, marginBottom: 18 }}>NIT {company.nit || "N/D"} · {branchCount} sucursal(es)</div>
+
+      <ErrorBanner msg={error} />
+
+      <Plate style={{ padding: 20, marginBottom: 16 }}>
+        <div style={{ fontSize: 11, letterSpacing: "0.08em", textTransform: "uppercase", color: T.accent, marginBottom: 12 }}>Suscripción</div>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 160px" }}>
+            <Field label="Precio por sucursal (Q/mes)" type="number" value={branchPrice} onChange={(e) => setBranchPrice(e.target.value)} />
+          </div>
+          <div style={{ flex: "1 1 160px" }}>
+            <span style={{ display: "block", fontSize: 11, letterSpacing: "0.08em", textTransform: "uppercase", color: T.muted, marginBottom: 6 }}>Estado</span>
+            <select value={status} onChange={(e) => setStatus(e.target.value)} style={{ width: "100%", background: T.bg, border: `1px solid ${T.border}`, borderRadius: 4, padding: "10px 12px", color: T.text, fontSize: 14 }}>
+              {Object.entries(SUB_STATUS_LABELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+          </div>
+        </div>
+        <div style={{ background: T.bg, border: `1px solid ${T.border}`, borderRadius: 4, padding: "10px 14px", margin: "14px 0", display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 14 }}>
+          <span style={{ color: T.muted }}>Total mensual ({branchCount} sucursal{branchCount !== 1 ? "es" : ""})</span>
+          <span style={{ color: T.accent, ...mono, fontWeight: 700 }}>Q{monthlyTotal.toFixed(2)}</span>
+        </div>
+        <div style={{ display: "flex", gap: 12, alignItems: "flex-end", marginBottom: 4 }}>
+          <div style={{ flex: "1 1 160px" }}>
+            <Field label="Vence el" type="date" value={periodEnd} onChange={(e) => setPeriodEnd(e.target.value)} />
+          </div>
+          <div style={{ marginBottom: 14 }}><DueBadge periodEnd={periodEnd} /></div>
+        </div>
+        <label style={{ display: "block", marginBottom: 14 }}>
+          <span style={{ display: "block", fontSize: 11, letterSpacing: "0.08em", textTransform: "uppercase", color: T.muted, marginBottom: 6 }}>Notas internas</span>
+          <textarea
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            rows={2}
+            style={{ width: "100%", background: T.bg, border: `1px solid ${T.border}`, borderRadius: 4, padding: "10px 12px", color: T.text, fontSize: 14, outline: "none", boxSizing: "border-box", fontFamily: "inherit", resize: "vertical" }}
+          />
+        </label>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <Button disabled={saving} onClick={saveSubscription}>
+            {saving ? <Loader2 size={16} className="animate-spin" /> : <><Save size={14} /> Guardar</>}
+          </Button>
+          {savedFlash && <span style={{ fontSize: 12, color: T.success }}>Guardado ✓</span>}
+        </div>
+      </Plate>
+
+      <Plate style={{ padding: 20, marginBottom: 16 }}>
+        <div style={{ fontSize: 11, letterSpacing: "0.08em", textTransform: "uppercase", color: T.accent, marginBottom: 12 }}>Registrar pago recibido</div>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 120px" }}>
+            <Field label="Monto (Q)" type="number" value={payAmount} onChange={(e) => setPayAmount(e.target.value)} placeholder={monthlyTotal.toFixed(2)} />
+          </div>
+          <div style={{ flex: "1 1 140px" }}>
+            <span style={{ display: "block", fontSize: 11, letterSpacing: "0.08em", textTransform: "uppercase", color: T.muted, marginBottom: 6 }}>Método</span>
+            <select value={payMethod} onChange={(e) => setPayMethod(e.target.value)} style={{ width: "100%", background: T.bg, border: `1px solid ${T.border}`, borderRadius: 4, padding: "10px 12px", color: T.text, fontSize: 14 }}>
+              {PAYMENT_METHODS_SUB.map((m) => <option key={m} value={m}>{m}</option>)}
+            </select>
+          </div>
+          <div style={{ flex: "1 1 140px" }}>
+            <Field label="Período (ej. Julio 2026)" value={payPeriod} onChange={(e) => setPayPeriod(e.target.value)} />
+          </div>
+        </div>
+        <Field label="Referencia / No. de boleta (opcional)" value={payReference} onChange={(e) => setPayReference(e.target.value)} />
+        <Button disabled={saving} onClick={logPayment}><CircleDollarSign size={14} /> Registrar pago</Button>
+      </Plate>
+
+      <Plate style={{ padding: 20, marginBottom: 40 }}>
+        <div style={{ fontSize: 11, letterSpacing: "0.08em", textTransform: "uppercase", color: T.accent, marginBottom: 12 }}>Historial de pagos</div>
+        {payments.length === 0 ? (
+          <div style={{ fontSize: 13, color: T.muted }}>Todavía no hay pagos registrados.</div>
+        ) : (
+          payments.map((p) => (
+            <div key={p.id} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", borderBottom: `1px solid ${T.border}`, fontSize: 13 }}>
+              <div>
+                <div style={{ color: T.text }}>{p.period_label || "Sin período"} · {p.method}</div>
+                <div style={{ color: T.muted, fontSize: 11 }}>{new Date(p.created_at).toLocaleDateString("es-GT")}{p.reference ? ` · Ref. ${p.reference}` : ""}</div>
+              </div>
+              <div style={{ color: T.accent, ...mono, fontWeight: 600 }}>Q{Number(p.amount).toFixed(2)}</div>
+            </div>
+          ))
+        )}
+      </Plate>
+    </div>
+  );
+}
+
 function AppShell({ session, setSession }) {
   const [view, setView] = useState("clientes");
   const [branches, setBranches] = useState(session.branches);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const isAdmin = session.profile.role === "admin";
+  const isPlatformAdmin = !!session.profile.is_platform_admin;
   const isMobile = useIsMobile();
 
   const nav = [
@@ -2835,6 +3178,7 @@ function AppShell({ session, setSession }) {
     { id: "checkout", label: "Checkout", icon: ExitIcon, ready: true },
     { id: "recibo", label: "Recibo de anticipo", icon: Receipt, ready: true },
     { id: "caja", label: "Caja / FEL", icon: Wrench, ready: false },
+    ...(isPlatformAdmin ? [{ id: "platform", label: "Panel de plataforma", icon: Crown, ready: true }] : []),
   ];
 
   function goTo(id) {
@@ -2968,6 +3312,7 @@ function AppShell({ session, setSession }) {
         {view === "checkout" && <CheckoutView token={session.token} companyId={session.company.id} />}
         {view === "recibo" && <ReciboView token={session.token} companyId={session.company.id} />}
         {view === "fel-config" && isAdmin && <FelConfigView token={session.token} companyId={session.company.id} branches={branches} />}
+        {view === "platform" && isPlatformAdmin && <PlatformPanelView token={session.token} />}
         {view === "sucursales" && (
           <SucursalesView
             token={session.token}
@@ -2984,9 +3329,40 @@ function AppShell({ session, setSession }) {
 // =========================================================
 // Root
 // =========================================================
+function MissingConfigScreen() {
+  return (
+    <div style={{ minHeight: "100vh", background: T.bg, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <Plate style={{ maxWidth: 460, padding: 28 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+          <AlertTriangle size={20} color={T.danger} />
+          <span style={{ ...display, fontSize: 18, fontWeight: 600, color: T.text }}>Faltan variables de entorno</span>
+        </div>
+        <div style={{ fontSize: 13, color: T.muted, lineHeight: 1.6, marginBottom: 14 }}>
+          La app necesita <code style={{ ...mono, color: T.accent }}>VITE_SUPABASE_URL</code> y{" "}
+          <code style={{ ...mono, color: T.accent }}>VITE_SUPABASE_ANON_KEY</code> para conectarse a Supabase.
+        </div>
+        <div style={{ fontSize: 13, color: T.muted, lineHeight: 1.6 }}>
+          Local: crea un archivo <code style={{ ...mono }}>.env</code> en la raíz del proyecto (mira{" "}
+          <code style={{ ...mono }}>.env.example</code>).<br />
+          Vercel/Netlify: agrégalas en Settings → Environment Variables y vuelve a desplegar.
+        </div>
+      </Plate>
+    </div>
+  );
+}
+
 export default function App() {
   useIndustrialFonts();
   const [session, setSession] = useState(null);
+
+  if (MISSING_CONFIG) return <MissingConfigScreen />;
+
+  if (session) {
+    const suspended = session.subscription?.status === "suspendido" && !session.profile.is_platform_admin;
+    if (suspended) {
+      return <SuspendedScreen company={session.company} onLogout={() => setSession(null)} />;
+    }
+  }
 
   return session ? (
     <AppShell session={session} setSession={setSession} />
