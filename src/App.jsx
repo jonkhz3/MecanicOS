@@ -3477,6 +3477,35 @@ function MissingConfigScreen() {
   );
 }
 
+function useOnlineStatus() {
+  const [online, setOnline] = useState(typeof navigator !== "undefined" ? navigator.onLine : true);
+  useEffect(() => {
+    const goOnline = () => setOnline(true);
+    const goOffline = () => setOnline(false);
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
+  }, []);
+  return online;
+}
+
+function OfflineBanner() {
+  const online = useOnlineStatus();
+  if (online) return null;
+  return (
+    <div style={{
+      position: "fixed", top: 0, left: 0, right: 0, zIndex: 100,
+      background: T.danger, color: "#fff", textAlign: "center",
+      padding: "8px 12px", fontSize: 13, fontWeight: 600,
+    }}>
+      Sin conexión — los cambios no se pueden guardar hasta que vuelva el internet.
+    </div>
+  );
+}
+
 function LoadingScreen() {
   return (
     <div style={{ minHeight: "100vh", background: T.bg, display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -3527,10 +3556,12 @@ export default function App() {
   }
 
   if (MISSING_CONFIG) return <MissingConfigScreen />;
-  if (checkingSession) return <LoadingScreen />;
 
-  if (pendingOnboarding) {
-    return (
+  let content;
+  if (checkingSession) {
+    content = <LoadingScreen />;
+  } else if (pendingOnboarding) {
+    content = (
       <OnboardingScreen
         token={pendingOnboarding.token}
         user={pendingOnboarding.user}
@@ -3538,15 +3569,19 @@ export default function App() {
         onCancel={() => { sb.auth.signOut(); setPendingOnboarding(null); }}
       />
     );
-  }
-
-  if (session) {
+  } else if (session) {
     const suspended = session.subscription?.status === "suspendido" && !session.profile.is_platform_admin;
-    if (suspended) {
-      return <SuspendedScreen company={session.company} onLogout={handleLogout} />;
-    }
-    return <AppShell session={session} setSession={setSessionState} onLogout={handleLogout} />;
+    content = suspended
+      ? <SuspendedScreen company={session.company} onLogout={handleLogout} />
+      : <AppShell session={session} setSession={setSessionState} onLogout={handleLogout} />;
+  } else {
+    content = <AuthScreen onAuthed={handleAuthed} />;
   }
 
-  return <AuthScreen onAuthed={handleAuthed} />;
+  return (
+    <>
+      <OfflineBanner />
+      {content}
+    </>
+  );
 }
