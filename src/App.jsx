@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
+import { createClient } from "@supabase/supabase-js";
 import { Wrench, Plus, Pencil, Trash2, LogOut, Building2, MapPin, Users, X, Loader2, Car, UserCog, ToggleLeft, ToggleRight, Menu, ClipboardCheck, Search, Share2, Printer, ArrowLeft, Check, Fuel, UserPlus, ClipboardList, PackagePlus, DollarSign, ChevronRight, Save, LogOut as ExitIcon, AlertTriangle, Receipt, Settings, Eye, EyeOff, ShieldAlert, ChevronDown, ChevronUp, Crown, Lock, Wallet, CircleDollarSign } from "lucide-react";
 
 // =========================================================
@@ -10,8 +11,14 @@ const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const MISSING_CONFIG = !SUPABASE_URL || !SUPABASE_ANON_KEY;
 
+// Cliente oficial — solo se usa para autenticación (login/registro/Google
+// y persistencia segura de sesión). Las operaciones de datos siguen usando
+// el wrapper liviano de abajo, que ya está probado en toda la app.
+const authClient = MISSING_CONFIG ? null : createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
 // =========================================================
-// Cliente Supabase minimalista (fetch puro, sin SDK)
+// Cliente Supabase minimalista (fetch puro para datos + RPC;
+// auth delegado a la librería oficial de arriba)
 // =========================================================
 function makeClient(url, anonKey) {
   const authHeaders = (token) => ({
@@ -33,20 +40,31 @@ function makeClient(url, anonKey) {
   return {
     auth: {
       async signUp(email, password) {
-        const res = await fetch(`${url}/auth/v1/signup`, {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ email, password }),
-        });
-        return parse(res);
+        const { data, error } = await authClient.auth.signUp({ email, password });
+        if (error) throw new Error(error.message);
+        return { access_token: data.session?.access_token || null, user: data.user };
       },
       async signIn(email, password) {
-        const res = await fetch(`${url}/auth/v1/token?grant_type=password`, {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ email, password }),
+        const { data, error } = await authClient.auth.signInWithPassword({ email, password });
+        if (error) throw new Error(error.message);
+        return { access_token: data.session.access_token, user: data.user };
+      },
+      async signInWithGoogle() {
+        const { error } = await authClient.auth.signInWithOAuth({
+          provider: "google",
+          options: { redirectTo: window.location.origin },
         });
-        return parse(res);
+        if (error) throw new Error(error.message);
+      },
+      async signOut() {
+        await authClient.auth.signOut();
+      },
+      async getSession() {
+        const { data } = await authClient.auth.getSession();
+        return data.session;
+      },
+      onAuthStateChange(callback) {
+        return authClient.auth.onAuthStateChange(callback);
       },
     },
     from(table) {
@@ -232,6 +250,21 @@ function ErrorBanner({ msg }) {
 // =========================================================
 // Pantalla: Login / Signup
 // =========================================================
+// Reconstruye la sesión completa (perfil + empresa + sucursales + suscripción)
+// a partir de un token válido. Se usa tanto en login normal como al
+// restaurar sesión (recarga de página) o volver de un redirect de Google.
+async function fetchFullSession(token, user) {
+  const profiles = await sb.from("profiles").select(token, "*", `&id=eq.${user.id}`);
+  if (!profiles?.length) return { needsOnboarding: true, token, user };
+  const profile = profiles[0];
+  const [companies, branches, subs] = await Promise.all([
+    sb.from("companies").select(token, "*", `&id=eq.${profile.company_id}`),
+    sb.from("branches").select(token, "*", `&company_id=eq.${profile.company_id}&order=name`),
+    sb.from("subscriptions").select(token, "*", `&company_id=eq.${profile.company_id}`).catch(() => []),
+  ]);
+  return { token, user, profile, company: companies[0], branches, subscription: subs?.[0] || null };
+}
+
 function AuthScreen({ onAuthed }) {
   const [mode, setMode] = useState("login"); // login | signup
   const [loading, setLoading] = useState(false);
@@ -253,18 +286,22 @@ function AuthScreen({ onAuthed }) {
     setError("");
     try {
       const auth = await sb.auth.signIn(form.email, form.password);
-      const token = auth.access_token;
-      const profiles = await sb.from("profiles").select(token, "*", `&id=eq.${auth.user.id}`);
-      if (!profiles?.length) throw new Error("No se encontró un perfil asociado a este usuario.");
-      const profile = profiles[0];
-      const companies = await sb.from("companies").select(token, "*", `&id=eq.${profile.company_id}`);
-      const branches = await sb.from("branches").select(token, "*", `&company_id=eq.${profile.company_id}&order=name`);
-      const subs = await sb.from("subscriptions").select(token, "*", `&company_id=eq.${profile.company_id}`).catch(() => []);
-      onAuthed({ token, user: auth.user, profile, company: companies[0], branches, subscription: subs?.[0] || null });
+      const result = await fetchFullSession(auth.access_token, auth.user);
+      if (result.needsOnboarding) throw new Error("No se encontró un perfil asociado a este usuario.");
+      onAuthed(result);
     } catch (e) {
       setError(e.message);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleGoogleLogin() {
+    setError("");
+    try {
+      await sb.auth.signInWithGoogle(); // redirige a Google; la sesión se resuelve al volver
+    } catch (e) {
+      setError(e.message);
     }
   }
 
@@ -369,6 +406,29 @@ function AuthScreen({ onAuthed }) {
           >
             {loading ? <Loader2 size={16} className="animate-spin" /> : mode === "login" ? "Entrar" : "Crear empresa y cuenta"}
           </Button>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "18px 0" }}>
+            <div style={{ flex: 1, height: 1, background: T.border }} />
+            <span style={{ fontSize: 11, color: T.muted, textTransform: "uppercase", letterSpacing: "0.05em" }}>o</span>
+            <div style={{ flex: 1, height: 1, background: T.border }} />
+          </div>
+
+          <button
+            onClick={handleGoogleLogin}
+            style={{
+              width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 10,
+              padding: "10px 16px", borderRadius: 4, border: `1px solid ${T.border}`, background: T.bg,
+              color: T.text, fontSize: 13, fontWeight: 500, cursor: "pointer",
+            }}
+          >
+            <svg width="16" height="16" viewBox="0 0 48 48">
+              <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3c-1.6 4.7-6.1 8-11.3 8-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.1 8 3l6-6C34.6 5.1 29.6 3 24 3 12.4 3 3 12.4 3 24s9.4 21 21 21 21-9.4 21-21c0-1.4-.1-2.5-.4-3.5z" />
+              <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.6 15.9 18.9 13 24 13c3.1 0 5.8 1.1 8 3l6-6C34.6 5.1 29.6 3 24 3 16.3 3 9.7 7.3 6.3 14.7z" />
+              <path fill="#4CAF50" d="M24 45c5.5 0 10.4-1.9 14.2-5.1l-6.6-5.4C29.6 36.6 26.9 37.5 24 37.5c-5.2 0-9.6-3.3-11.2-7.9l-6.5 5C9.6 41.7 16.3 45 24 45z" />
+              <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.3-2.2 4.2-4.1 5.5l6.6 5.4C41.6 35.6 45 30.2 45 24c0-1.4-.1-2.5-.4-3.5z" />
+            </svg>
+            Continuar con Google
+          </button>
         </Plate>
 
         <div style={{ textAlign: "center", marginTop: 16, fontSize: 12, color: T.muted }}>
@@ -3158,7 +3218,7 @@ function PlatformCompanyDetail({ token, company, branchCount, subscription, paym
   );
 }
 
-function AppShell({ session, setSession }) {
+function AppShell({ session, setSession, onLogout }) {
   const [view, setView] = useState("clientes");
   const [branches, setBranches] = useState(session.branches);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -3248,7 +3308,7 @@ function AppShell({ session, setSession }) {
       <div style={{ borderTop: `1px solid ${T.border}`, paddingTop: 14, marginTop: 14 }}>
         <div style={{ fontSize: 12, color: T.text, marginBottom: 2 }}>{session.profile.full_name}</div>
         <div style={{ fontSize: 11, color: T.muted, textTransform: "capitalize", marginBottom: 10 }}>{session.profile.role}</div>
-        <Button variant="ghost" style={{ width: "100%", justifyContent: "center" }} onClick={() => setSession(null)}>
+        <Button variant="ghost" style={{ width: "100%", justifyContent: "center" }} onClick={onLogout}>
           <LogOut size={14} /> Salir
         </Button>
       </div>
@@ -3329,6 +3389,72 @@ function AppShell({ session, setSession }) {
 // =========================================================
 // Root
 // =========================================================
+// =========================================================
+// Onboarding — cuando alguien entra con Google por primera vez
+// y todavía no tiene empresa/perfil creado
+// =========================================================
+function OnboardingScreen({ token, user, onComplete, onCancel }) {
+  const [form, setForm] = useState({ companyName: "", companyNit: "", companyPhone: "", fullName: "", phone: "" });
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+
+  async function complete() {
+    setError("");
+    if (!form.companyName || !form.fullName) {
+      setError("Completa el nombre de la empresa y tu nombre.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const [{ company_id, branch_id }] = await sb.rpc(token, "onboard_company", {
+        p_company_name: form.companyName,
+        p_company_nit: form.companyNit || null,
+        p_company_phone: form.companyPhone || null,
+        p_full_name: form.fullName,
+        p_user_phone: form.phone || null,
+      });
+      const result = await fetchFullSession(token, user);
+      onComplete(result.needsOnboarding ? { token, user, company: { id: company_id, name: form.companyName }, branches: [{ id: branch_id, name: "Sucursal Principal" }] } : result);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div style={{ minHeight: "100vh", background: T.bg, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div style={{ width: "100%", maxWidth: 420 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, justifyContent: "center", marginBottom: 24 }}>
+          <Wrench size={22} color={T.accent} />
+          <span style={{ ...display, fontSize: 22, fontWeight: 700, color: T.text, letterSpacing: "0.02em" }}>
+            MECANIC<span style={{ color: T.accent }}>OS</span>
+          </span>
+        </div>
+        <Plate style={{ padding: 28 }}>
+          <div style={{ fontSize: 15, color: T.text, marginBottom: 4 }}>Ya casi — falta tu taller</div>
+          <div style={{ fontSize: 12, color: T.muted, marginBottom: 18 }}>
+            Conectado como {user.email}. Completa estos datos para crear tu empresa.
+          </div>
+          <ErrorBanner msg={error} />
+          <Field label="Nombre del taller" value={form.companyName} onChange={set("companyName")} placeholder="Taller El Motor S.A." />
+          <Field label="NIT" value={form.companyNit} onChange={set("companyNit")} placeholder="12345678-9" />
+          <Field label="Teléfono del taller" value={form.companyPhone} onChange={set("companyPhone")} placeholder="5555-5555" />
+          <Field label="Tu nombre" value={form.fullName} onChange={set("fullName")} placeholder="Jonathan Pérez" />
+          <Field label="Tu teléfono" value={form.phone} onChange={set("phone")} placeholder="5555-5555" />
+          <Button variant="primary" style={{ width: "100%", justifyContent: "center", marginTop: 6 }} disabled={loading} onClick={complete}>
+            {loading ? <Loader2 size={16} className="animate-spin" /> : "Crear empresa y cuenta"}
+          </Button>
+          <button onClick={onCancel} style={{ width: "100%", textAlign: "center", background: "none", border: "none", color: T.muted, fontSize: 12, marginTop: 14, cursor: "pointer" }}>
+            Cancelar y cerrar sesión
+          </button>
+        </Plate>
+      </div>
+    </div>
+  );
+}
+
 function MissingConfigScreen() {
   return (
     <div style={{ minHeight: "100vh", background: T.bg, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
@@ -3351,22 +3477,76 @@ function MissingConfigScreen() {
   );
 }
 
+function LoadingScreen() {
+  return (
+    <div style={{ minHeight: "100vh", background: T.bg, display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <Loader2 size={24} className="animate-spin" color={T.accent} />
+    </div>
+  );
+}
+
 export default function App() {
   useIndustrialFonts();
-  const [session, setSession] = useState(null);
+  const [session, setSessionState] = useState(null);
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [pendingOnboarding, setPendingOnboarding] = useState(null); // { token, user } cuando falta crear empresa
+
+  useEffect(() => {
+    if (MISSING_CONFIG) { setCheckingSession(false); return; }
+
+    (async () => {
+      const supaSession = await sb.auth.getSession();
+      if (supaSession) {
+        const result = await fetchFullSession(supaSession.access_token, supaSession.user);
+        if (result.needsOnboarding) setPendingOnboarding({ token: supaSession.access_token, user: supaSession.user });
+        else setSessionState(result);
+      }
+      setCheckingSession(false);
+    })();
+
+    const { data: listener } = sb.auth.onAuthStateChange((event, supaSession) => {
+      if (event === "TOKEN_REFRESHED" && supaSession) {
+        setSessionState((s) => (s ? { ...s, token: supaSession.access_token } : s));
+      }
+      if (event === "SIGNED_OUT") {
+        setSessionState(null);
+        setPendingOnboarding(null);
+      }
+    });
+    return () => listener.subscription.unsubscribe();
+  }, []);
+
+  function handleAuthed(result) {
+    setPendingOnboarding(null);
+    setSessionState(result);
+  }
+
+  function handleLogout() {
+    sb.auth.signOut();
+    setSessionState(null);
+  }
 
   if (MISSING_CONFIG) return <MissingConfigScreen />;
+  if (checkingSession) return <LoadingScreen />;
+
+  if (pendingOnboarding) {
+    return (
+      <OnboardingScreen
+        token={pendingOnboarding.token}
+        user={pendingOnboarding.user}
+        onComplete={handleAuthed}
+        onCancel={() => { sb.auth.signOut(); setPendingOnboarding(null); }}
+      />
+    );
+  }
 
   if (session) {
     const suspended = session.subscription?.status === "suspendido" && !session.profile.is_platform_admin;
     if (suspended) {
-      return <SuspendedScreen company={session.company} onLogout={() => setSession(null)} />;
+      return <SuspendedScreen company={session.company} onLogout={handleLogout} />;
     }
+    return <AppShell session={session} setSession={setSessionState} onLogout={handleLogout} />;
   }
 
-  return session ? (
-    <AppShell session={session} setSession={setSession} />
-  ) : (
-    <AuthScreen onAuthed={setSession} />
-  );
+  return <AuthScreen onAuthed={handleAuthed} />;
 }
